@@ -3259,72 +3259,117 @@ func TestAppendHistogramsWithStartTimestamp(t *testing.T) {
 // TestV2ReadsNativeHistogramsFromWAL exercises the path from config loading to
 // delivery, without bypassing the WAL watcher by calling AppendHistograms.
 func TestV2ReadsNativeHistogramsFromWAL(t *testing.T) {
-	protoMsg := remoteapi.WriteV2MessageType
-	dir := t.TempDir()
-
-	series := []record.RefSeries{
-		{
-			Ref:    chunks.HeadSeriesRef(0),
-			Labels: labels.FromStrings("__name__", "test_histogram"),
-		},
+	type reload struct {
+		option string
+		want   bool
 	}
-	histograms := []record.RefHistogramSample{
-		{
-			Ref: chunks.HeadSeriesRef(0),
-			// The watcher starts at the wall clock of Start(); use a future
-			// timestamp so a pre-written record is not filtered out.
-			T: time.Now().Add(time.Hour).UnixMilli(),
-			H: &histogram.Histogram{
-				Schema:          0,
-				ZeroThreshold:   1e-128,
-				Count:           1,
-				Sum:             0,
-				PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
-				PositiveBuckets: []int64{1},
-			},
-		},
-	}
-
-	w, err := wlog.New(nil, nil, filepath.Join(dir, "wal"), compression.None)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, w.Close()) }()
-
-	enc := record.Encoder{}
-	require.NoError(t, w.Log(enc.Series(series, nil)))
-
-	cfg, err := config.Load(`
+	for _, tc := range []struct {
+		name  string
+		steps []reload
+	}{
+		{name: "fresh unset", steps: []reload{{"", true}}},
+		{name: "fresh explicit false", steps: []reload{{"    send_native_histograms: false\n", false}}},
+		{name: "false to unset", steps: []reload{{"    send_native_histograms: false\n", false}, {"", true}}},
+		{name: "unset to false", steps: []reload{{"", true}, {"    send_native_histograms: false\n", false}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			series := []record.RefSeries{
+				{Ref: chunks.HeadSeriesRef(0), Labels: labels.FromStrings("__name__", "test_histogram")},
+				{Ref: chunks.HeadSeriesRef(1), Labels: labels.FromStrings("__name__", "test_float_histogram")},
+				{Ref: chunks.HeadSeriesRef(2), Labels: labels.FromStrings("__name__", "processed_marker")},
+			}
+			w, err := wlog.New(nil, nil, filepath.Join(dir, "wal"), compression.None)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, w.Close()) }()
+			s := NewWriteStorage(nil, nil, dir, time.Second, nil, false, false, false)
+			defer func() { require.NoError(t, s.Close()) }()
+			enc := record.Encoder{}
+			for i, step := range tc.steps {
+				if i > 0 {
+					// New watchers replay older segments for series only. Keep the
+					// previous phase's future-dated data out of the current segment.
+					_, err := w.NextSegmentSync()
+					require.NoError(t, err)
+				}
+				require.NoError(t, w.Log(enc.Series(series, nil)))
+				cfg, err := config.Load(`
 remote_write:
   - url: http://localhost
     protobuf_message: io.prometheus.write.v2.Request
-    queue_config:
+`+step.option+`    queue_config:
       max_shards: 1
+      max_samples_per_send: 1
       batch_send_deadline: 100ms
 `, promslog.NewNopLogger())
-	require.NoError(t, err)
-	s := NewWriteStorage(nil, nil, dir, time.Second, nil, false, false, false)
-	defer func() { require.NoError(t, s.Close()) }()
-	require.NoError(t, s.ApplyConfig(cfg))
-	hash, err := toHash(cfg.RemoteWriteConfigs[0])
-	require.NoError(t, err)
-	m := s.queues[hash]
-	require.NotNil(t, m)
-	require.True(t, m.sendNativeHistograms)
+				require.NoError(t, err)
+				require.NoError(t, s.ApplyConfig(cfg))
+				hash, err := toHash(cfg.RemoteWriteConfigs[0])
+				require.NoError(t, err)
+				m := s.queues[hash]
+				require.NotNil(t, m)
+				require.Equal(t, step.want, m.sendNativeHistograms)
 
-	c := NewTestWriteClient(protoMsg)
-	c.expectHistograms(histograms, series)
-	m.SetClient(c)
-	hs, cbHs := enc.HistogramSamples(histograms, nil)
-	require.Empty(t, cbHs)
-	require.NoError(t, w.Log(hs))
+				// Watcher startup uses wall time; future timestamps survive replay filtering.
+				ts := time.Now().Add(time.Hour).UnixMilli()
+				histograms := []record.RefHistogramSample{{
+					Ref: chunks.HeadSeriesRef(0),
+					T:   ts,
+					H: &histogram.Histogram{
+						Schema:          0,
+						ZeroThreshold:   1e-128,
+						Count:           1,
+						Sum:             0,
+						PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+						PositiveBuckets: []int64{1},
+					},
+				}}
+				floatHistograms := []record.RefFloatHistogramSample{{
+					Ref: chunks.HeadSeriesRef(1),
+					T:   ts,
+					FH: &histogram.FloatHistogram{
+						Schema:          0,
+						ZeroThreshold:   1e-128,
+						Count:           1.5,
+						Sum:             0,
+						PositiveSpans:   []histogram.Span{{Offset: 0, Length: 1}},
+						PositiveBuckets: []float64{1.5},
+					},
+				}}
+				marker := []record.RefSample{{Ref: chunks.HeadSeriesRef(2), T: ts, V: float64(i + 1)}}
+				c := NewTestWriteClient(remoteapi.WriteV2MessageType)
+				c.expectSamples(marker, series)
+				if step.want {
+					c.expectHistograms(histograms, series)
+					c.expectFloatHistograms(floatHistograms, series)
+				}
+				m.SetClient(c)
+				hs, cbHs := enc.HistogramSamples(histograms, nil)
+				require.Empty(t, cbHs)
+				fhs, cbFHs := enc.FloatHistogramSamples(floatHistograms, nil)
+				require.Empty(t, cbFHs)
+				require.NoError(t, w.Log(hs, fhs, enc.Samples(marker, nil)))
 
-	// Notify is non-blocking and can be missed while the watcher starts.
-	require.Eventually(t, func() bool {
-		m.watcher.Notify()
-		c.mtx.Lock()
-		defer c.mtx.Unlock()
-		return deepLen(c.receivedHistograms) > 0
-	}, 10*time.Second, 10*time.Millisecond)
-	c.waitForExpectedData(t, time.Second)
+				// The single shard sends batches synchronously. Receiving this
+				// later sample proves the preceding histogram records were processed.
+				require.Eventually(t, func() bool {
+					m.watcher.Notify()
+					c.mtx.Lock()
+					defer c.mtx.Unlock()
+					return deepLen(c.receivedSamples) > 0
+				}, 10*time.Second, 10*time.Millisecond)
+				c.waitForExpectedData(t, time.Second)
+				if !step.want {
+					func() {
+						c.mtx.Lock()
+						defer c.mtx.Unlock()
+						require.Empty(t, c.receivedHistograms)
+						require.Empty(t, c.receivedFloatHistograms)
+					}()
+				}
+			}
+		})
+	}
 }
 
 type nhcbQueueTestOptions struct {
