@@ -626,22 +626,33 @@ func TestWriteStorageApplyConfig_SendNativeHistograms(t *testing.T) {
 		{
 			name:    "v2 defaults to true and can opt out on reload",
 			message: remoteapi.WriteV2MessageType,
-			steps:   []reload{{"", true}, {"    send_native_histograms: false\n", false}, {"", true}},
+			steps:   []reload{{"", true}, {"    send_native_histograms: true\n", true}, {"", true}, {"    send_native_histograms: false\n", false}, {"", true}},
+		},
+		{
+			name:    "v2 explicit false can be enabled and disabled on reload",
+			message: remoteapi.WriteV2MessageType,
+			steps:   []reload{{"    send_native_histograms: false\n", false}, {"", true}, {"    send_native_histograms: false\n", false}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewWriteStorage(nil, nil, t.TempDir(), time.Millisecond, nil, false, false, false)
 			t.Cleanup(func() { require.NoError(t, s.Close()) })
 			var previous *QueueManager
+			var previousWant bool
 			for _, step := range tc.steps {
 				cfg, err := config.Load(yamlPrefix+string(tc.message)+"\n"+step.option, promslog.NewNopLogger())
 				require.NoError(t, err)
 				require.NoError(t, s.ApplyConfig(cfg))
 				require.Len(t, s.queues, 1)
 				for _, qm := range s.queues {
-					require.NotSame(t, previous, qm, "a change in send_native_histograms must replace the queue")
+					if previous != nil && previousWant == step.want {
+						require.Same(t, previous, qm, "equivalent effective configs must reuse the queue")
+					} else {
+						require.NotSame(t, previous, qm, "a change in send_native_histograms must replace the queue")
+					}
 					require.Equal(t, step.want, qm.sendNativeHistograms)
 					previous = qm
+					previousWant = step.want
 				}
 			}
 		})
